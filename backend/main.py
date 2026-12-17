@@ -38,7 +38,7 @@ except ImportError:
 import json
 import logging
 
-from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import RedirectResponse as _RedirectResponse  # usado en el middleware de dominio
 from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
 
@@ -48,9 +48,10 @@ from report_service import generar_informe
 from i18n import normalize_lang
 from usage_store import (
     is_valid_email, normalize_email,
-    consume_if_allowed, refund_consumption, add_credits, mark_event_processed_if_new,
+    consume_if_allowed, refund_consumption, apply_paid_checkout, mark_event_processed,
 )
 import stripe_service
+import invoice_service
 
 logging.basicConfig(level=logging.INFO if not settings.debug else logging.DEBUG)
 logger = logging.getLogger("vetlla")
@@ -108,6 +109,12 @@ def _public_base_url(request: Request) -> str:
 async def _startup():
     for problem in validate_runtime():
         logger.warning("CONFIG: %s", problem)
+    if not stripe_service.is_configured():
+        logger.warning("CONFIG: Stripe sin configurar: %s", ", ".join(stripe_service.missing_config()))
+    # Facturas que quedaron pendientes (fallo, reinicio, Resend sin configurar).
+    # En un hilo aparte para no retrasar el arranque si Stripe o Resend tardan.
+    import threading
+    threading.Thread(target=invoice_service.retry_unsent, daemon=True).start()
 
 
 # --- Landing (página comercial) --------------------------------------------
@@ -298,18 +305,21 @@ async def checkout_easy(request: Request):
 
 # --- Stripe: webhook (fuente de verdad de los pagos) ------------------------
 @app.post("/api/stripe/webhook")
-async def stripe_webhook(request: Request):
+async def stripe_webhook(request: Request, background_tasks: BackgroundTasks):
     """
     Recibe los eventos de Stripe. Cuando se confirma el pago del bono Easy
-    (checkout.session.completed), carga 5 créditos al email que la persona
-    escribió en el Checkout de Stripe.
+    (checkout.session.completed con payment_status 'paid'):
+      1. Si la dirección está fuera de península y Baleares, reembolsa y no
+         acredita nada.
+      2. En una sola escritura atómica: carga los créditos al email del
+         Checkout, registra la factura pendiente y marca el evento como
+         procesado. Si esa escritura falla se responde 500 y Stripe reintenta.
+      3. Responde 200 y genera y envía la factura en segundo plano. Si la
+         factura falla, el crédito no se toca: se reintenta al arrancar.
 
-    IMPORTANTE: hay que dar de alta esta URL como endpoint de webhook en el
-    dashboard de Stripe (Developers -> Webhooks) para que Stripe empiece a
-    llamarla, y copiar el "Signing secret" que genera a la variable de
-    entorno STRIPE_WEBHOOK_SECRET. Sin eso, Stripe nunca llega a avisarnos
-    de los pagos y no se cargará ningún crédito, aunque el cobro sí se haya
-    hecho correctamente en Stripe.
+    El endpoint hay que darlo de alta en Stripe (Workbench -> Webhooks) con
+    el evento checkout.session.completed, y su "Signing secret" va en
+    STRIPE_WEBHOOK_SECRET.
     """
     payload = await request.body()
     sig_header = request.headers.get("stripe-signature", "")
@@ -323,46 +333,67 @@ async def stripe_webhook(request: Request):
         logger.warning("Webhook de Stripe con firma inválida — descartado.")
         return JSONResponse(status_code=400, content={"error": "invalid_signature"})
 
-    if stripe_service.get_event_type(event) != "checkout.session.completed":
-        # Otros eventos (p.ej. los que Stripe manda al crear el endpoint):
-        # se aceptan con 200 para que Stripe no los reintente en bucle.
-        return JSONResponse(content={"received": True, "ignored": stripe_service.get_event_type(event)})
+    event_type = stripe_service.get_event_type(event)
+    if event_type != "checkout.session.completed":
+        # Otros eventos: 200 para que Stripe no los reintente en bucle.
+        return JSONResponse(content={"received": True, "ignored": event_type})
 
-    # --- Protección 1: idempotencia -----------------------------------------
-    # Stripe REINTENTA los webhooks. Sin esto, el mismo pago cargaría el bono
-    # varias veces y el cliente acabaría con 10 o 15 créditos habiendo pagado
-    # una sola vez.
     event_id = stripe_service.get_event_id(event)
-    if not mark_event_processed_if_new(event_id):
-        logger.info("Evento de Stripe %s ya procesado — ignorado (reintento).", event_id or "sin-id")
-        return JSONResponse(content={"received": True, "duplicate": True})
+    session = stripe_service.get_session(event)
+    session_id = session.get("id") or ""
 
-    # --- Protección 2: solo pagos realmente cobrados ------------------------
-    # checkout.session.completed también llega con payment_status 'unpaid'
-    # (pagos diferidos o pendientes). Cargar créditos ahí sería entregar
-    # producto sin haber cobrado.
+    # Solo pagos realmente cobrados (no 'unpaid' ni 'no_payment_required').
     if not stripe_service.is_paid_session(event):
-        logger.warning("Sesión completada pero NO pagada (%s) — no se cargan créditos.", event_id)
+        logger.warning("Sesión %s completada pero NO pagada (%s) — no se cargan créditos.", session_id, event_id)
         return JSONResponse(content={"received": True, "unpaid": True})
 
     if not stripe_service.is_easy_bundle(event):
         logger.info("Compra que no es el bono Easy (%s) — sin créditos que cargar.", event_id)
         return JSONResponse(content={"received": True, "not_easy_bundle": True})
 
-    email = stripe_service.extract_paid_email(event)
+    billing = stripe_service.extract_billing(event)
+    email = billing.get("email") or stripe_service.extract_paid_email(event)
     if not email:
-        # No se puede vincular el bono a nadie. Se registra bien alto: hay un
-        # cobro real sin producto entregado y hay que resolverlo a mano.
-        logger.error("PAGO SIN EMAIL (%s) — cobro realizado sin poder cargar créditos. Revisar en Stripe.", event_id)
+        # Cobro real sin poder vincular el bono a nadie: hay que resolverlo a mano.
+        logger.error("PAGO SIN EMAIL (%s, %s) — cobro sin créditos cargados. Revisar en Stripe.", session_id, event_id)
         return JSONResponse(content={"received": True, "no_email": True})
 
+    # Fuera de territorio (Canarias, Ceuta, Melilla, extranjero): reembolso.
+    motivo = stripe_service.outside_sales_territory(billing)
+    if motivo:
+        try:
+            refund_id = stripe_service.refund_session(event)
+        except Exception:
+            logger.exception("No se pudo reembolsar la sesión %s (%s) — Stripe reintentará.", session_id, motivo)
+            return JSONResponse(status_code=500, content={"error": "refund_failed"})
+        mark_event_processed(event_id)
+        logger.warning("Compra fuera de territorio (%s): sesión %s reembolsada (%s). Sin créditos.",
+                       motivo, session_id, refund_id)
+        return JSONResponse(content={"received": True, "refunded": True})
+
     email_norm = normalize_email(email)
-    add_credits(email_norm, stripe_service.EASY_BUNDLE_CREDITS)
-    stripe_service.on_checkout_completed_notify_invoicing(
-        email_norm, stripe_service.get_amount_cents(event)
-    )
-    logger.info(
-        "Bono Easy cargado: %s +%d créditos (evento %s)",
-        email_norm, stripe_service.EASY_BUNDLE_CREDITS, event_id,
-    )
+    invoice = {
+        "session_id": session_id,
+        "client_reference_id": session.get("client_reference_id") or "",
+        "livemode": stripe_service.is_livemode(event),
+        "billing": billing,
+        "amounts": stripe_service.extract_amounts(event),
+        "tax_percentage": None,
+    }
+    try:
+        applied = apply_paid_checkout(
+            event_id, session_id, email_norm, stripe_service.EASY_BUNDLE_CREDITS, invoice
+        )
+    except Exception:
+        # Nada ha quedado marcado: el reintento de Stripe lo procesará entero.
+        logger.exception("ERROR guardando la compra %s (%s) — Stripe reintentará.", session_id, event_id)
+        return JSONResponse(status_code=500, content={"error": "store_failed"})
+
+    if not applied:
+        logger.info("Evento %s / sesión %s ya procesado — ignorado (reintento).", event_id, session_id)
+        return JSONResponse(content={"received": True, "duplicate": True})
+
+    logger.info("Bono Easy cargado: %s +%d créditos (sesión %s, evento %s)",
+                email_norm, stripe_service.EASY_BUNDLE_CREDITS, session_id, event_id)
+    background_tasks.add_task(invoice_service.process_invoice, session_id)
     return JSONResponse(content={"received": True})

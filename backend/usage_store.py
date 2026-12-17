@@ -310,3 +310,124 @@ def refund_consumption(email: str, consumed: str | None) -> None:
 
         data["users"][email] = user
         _write_store(data)
+
+
+# --- Compras pagadas y facturas ----------------------------------------------
+# Las facturas se guardan en el mismo fichero, en data["invoices"], indexadas
+# por el ID de la sesión de Checkout de Stripe:
+#   {"status": "pending" | "generated" | "sent", "number": "2026-001" | None,
+#    "livemode": bool, "email": ..., "billing": {...}, "amounts": {...}, ...}
+#
+# El número de factura NO se asigna al pagar, sino al generar el PDF
+# (allocate_invoice_number). Así, si en modo real faltan los datos del
+# emisor, no se gastan números de la serie y no quedan huecos.
+
+def apply_paid_checkout(
+    event_id: str,
+    session_id: str,
+    email: str,
+    credits: int,
+    invoice: dict,
+    *,
+    validity_days: int = BUNDLE_VALIDITY_DAYS,
+) -> bool:
+    """
+    En UNA sola escritura atómica: carga el lote de créditos, registra la
+    factura pendiente y marca el evento como procesado.
+
+    Devuelve True si se ha aplicado y False si el evento (o la sesión) ya
+    estaba procesado. Si la escritura falla, lanza la excepción y NO queda
+    nada marcado: Stripe reintenta y el reintento se procesa entero.
+    """
+    if not event_id or not session_id:
+        return False
+    email = normalize_email(email)
+    now = _now()
+    with _lock:
+        data = _read_store()
+        processed = data.setdefault("processed_events", {})
+        invoices = data.setdefault("invoices", {})
+        if event_id in processed or session_id in invoices:
+            return False
+
+        user = _user(data, email)
+        user.setdefault("credit_batches", []).append({
+            "credits": credits,
+            "purchased_at": _iso(now),
+            "expires_at": _iso(now + timedelta(days=validity_days)),
+            "checkout_session": session_id,
+        })
+        data["users"][email] = user
+
+        record = dict(invoice)
+        record.update({
+            "status": "pending",
+            "number": None,
+            "email": email,
+            "paid_at": _iso(now),
+            "valid_until": _iso(now + timedelta(days=validity_days)),
+        })
+        invoices[session_id] = record
+
+        cutoff = now - timedelta(days=PROCESSED_EVENT_RETENTION_DAYS)
+        for old_id in [k for k, v in processed.items() if (_parse(v) or now) < cutoff]:
+            processed.pop(old_id, None)
+        processed[event_id] = _iso(now)
+
+        _write_store(data)
+        return True
+
+
+def mark_event_processed(event_id: str) -> None:
+    """Marca un evento como procesado sin más (p. ej. tras un reembolso)."""
+    if event_id:
+        mark_event_processed_if_new(event_id)
+
+
+def get_invoice(session_id: str) -> dict | None:
+    with _lock:
+        data = _read_store()
+    rec = data.get("invoices", {}).get(session_id)
+    return dict(rec) if rec else None
+
+
+def list_unsent_invoices() -> list[str]:
+    """IDs de sesión cuyas facturas no se han enviado todavía."""
+    with _lock:
+        data = _read_store()
+    return [sid for sid, rec in data.get("invoices", {}).items() if rec.get("status") != "sent"]
+
+
+def allocate_invoice_number(session_id: str, series: str) -> str:
+    """
+    Asigna (una sola vez) el siguiente número correlativo de la serie a la
+    factura de esa sesión y lo devuelve. Si ya tenía número, devuelve el
+    mismo: los reintentos no consumen números nuevos.
+    Formato: f"{series}{contador:03d}", p. ej. "2026-001" o "TEST-001".
+    """
+    with _lock:
+        data = _read_store()
+        rec = data.get("invoices", {}).get(session_id)
+        if rec is None:
+            raise KeyError(f"No hay factura registrada para la sesión {session_id}")
+        if rec.get("number"):
+            return rec["number"]
+        counters = data.setdefault("_meta", {}).setdefault("invoice_counters", {})
+        n = int(counters.get(series, 0)) + 1
+        counters[series] = n
+        number = f"{series}{n:03d}"
+        rec["number"] = number
+        rec["issued_at"] = _iso(_now())
+        _write_store(data)
+        return number
+
+
+def set_invoice_status(session_id: str, status: str, **extra) -> None:
+    with _lock:
+        data = _read_store()
+        rec = data.get("invoices", {}).get(session_id)
+        if rec is None:
+            return
+        rec["status"] = status
+        rec.update(extra)
+        _write_store(data)
