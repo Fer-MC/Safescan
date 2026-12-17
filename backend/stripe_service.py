@@ -67,7 +67,10 @@ def create_easy_checkout_session(*, success_url: str, cancel_url: str) -> str:
 
     session = stripe.checkout.Session.create(
         mode="payment",
-        payment_method_types=["card"],
+        # Solo tarjeta (Apple Pay y Google Pay van como tarjeta). Desde la
+        # API 2026-10-28.endive Stripe ya no acepta `payment_method_types`
+        # en Checkout y exige `allowed_payment_method_types`.
+        allowed_payment_method_types=["card"],
         line_items=[
             {
                 "price_data": {
